@@ -1,0 +1,140 @@
+Bootstrap: docker
+From: maven:3.9.11-eclipse-temurin-17-noble
+Stage: build
+
+%post
+    set -e
+    mkdir -p /opt/src /opt/dist
+    cd /opt/src
+
+    # upstream tags SAGE 4.2 as sage-v4.2; the commit check guards against a moved tag
+    git clone --depth 1 --branch sage-v4.2 https://github.com/hartwigmedical/hmftools.git
+    cd hmftools
+    test "$(git rev-parse HEAD)" = "b17f238db911631cf86baf05402f65df55b1dc88"
+
+    # bounded memory: one thread, capped heap, in-process compiler, no tests.
+    # -DskipTests rather than maven.test.skip: sage depends on the hmf-common test-jar
+    export MAVEN_OPTS="-Xmx2g -XX:ActiveProcessorCount=4"
+    mvn -B -ntp -Dmaven.repo.local=/opt/src/m2 -pl sage -am -DskipTests -Dmaven.compiler.fork=false package
+
+    cp sage/target/sage-4.2-jar-with-dependencies.jar /opt/dist/sage.jar
+    cp LICENSE /opt/dist/LICENSE
+
+    cd /
+    rm -rf /opt/src
+
+
+Bootstrap: docker
+From: debian:bookworm-20261123-slim
+Stage: final
+
+%files from build
+    /opt/dist/sage.jar /opt/sage/sage.jar
+    /opt/dist/LICENSE /opt/sage/LICENSE
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+
+    # freeze the whole apt dependency tree at the date of the base image
+    SNAPSHOT=20261123T000000Z
+    cat > /etc/apt/sources.list.d/debian.sources <<EOF
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian/${SNAPSHOT}
+Suites: bookworm bookworm-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian-security/${SNAPSHOT}
+Suites: bookworm-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+    apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update
+
+    # R and its packages are required by the -bqr_write_plot option
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        openjdk-17-jre-headless=17.0.21.1+2-1~deb12u1 \
+        r-base-core=4.2.2.20221110-2 \
+        r-cran-ggplot2=3.4.1+dfsg-1 \
+        r-cran-dplyr=1.0.10-1 \
+        r-cran-tidyr=1.3.0-1 \
+        r-cran-patchwork=1.1.2-1 \
+        fonts-dejavu-core=2.37-6
+
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    # 'sage' command: JVM options go to java, everything else to the jar
+    cat > /usr/local/bin/sage <<'EOF'
+#!/bin/bash
+# Usage: sage [-Xmx16g] [-XX:...] [-D...] [com.hartwig.<MainClass>] <sage arguments>
+# The maximum heap is 2g unless -Xmx is given.
+set -euo pipefail
+
+# keep the host R setup (bound HOME, exported variables) away from Rscript
+export R_LIBS_USER=/nonexistent R_ENVIRON_USER=/dev/null R_PROFILE_USER=/dev/null
+unset R_HOME R_LIBS
+
+# java keeps the last -Xmx, so a user value overrides this default
+jvm_args=(-Xmx2g)
+app_args=()
+for arg in "$@"; do
+    case "$arg" in
+        -Xm*|-Xs*|-XX*|-D*) jvm_args+=("$arg") ;;
+        *) app_args+=("$arg") ;;
+    esac
+done
+
+if [[ ${app_args[0]:-} == com.hartwig.* ]]; then
+    exec /usr/bin/java "${jvm_args[@]}" -cp /opt/sage/sage.jar "${app_args[@]}"
+fi
+exec /usr/bin/java "${jvm_args[@]}" -jar /opt/sage/sage.jar "${app_args[@]}"
+EOF
+    chmod 755 /usr/local/bin/sage
+    chmod 644 /opt/sage/sage.jar /opt/sage/LICENSE
+
+%environment
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+
+%runscript
+    exec /usr/local/bin/sage "$@"
+
+%test
+    set -e
+    export LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+    sage -Xmx512m -version
+    sage -Xmx512m -version | grep -q "^Sage version 4\.2$"
+
+    # the jar loads and exposes its options
+    sage -Xmx512m -help | grep -q "tumor_bam"
+
+    # the BQR plot script shipped in the jar runs with the installed R packages
+    tmp=$(mktemp -d)
+    cd "$tmp"
+    Rscript -e 'unzip("/opt/sage/sage.jar", "r/baseQualityRecalibrationPlot.R", exdir=".")'
+    printf 'alt\tref\ttrinucleotideContext\treadType\tcount\toriginalQual\trecalibratedQual\n' > test.bqr.tsv
+    printf 'T\tC\tACA\tNONE\t100\t37\t35.50\nA\tG\tTGT\tNONE\t80\t25\t26.00\n' >> test.bqr.tsv
+    Rscript r/baseQualityRecalibrationPlot.R test.bqr.tsv
+    test -s test.bqr.png
+    cd /
+    rm -rf "$tmp"
+
+%labels
+    Author Thomas Cokelaer, Claude
+    Version 4.2.0
+    Description HMF SAGE somatic and germline SNV/MNV/indel caller 4.2 (hmftools), built from source
+
+%help
+    HMF SAGE 4.2 (https://github.com/hartwigmedical/hmftools/tree/master/sage)
+
+    apptainer exec <img> sage -Xmx16g -tumor SAMPLE -tumor_bam tumor.bam ... -output_vcf out.vcf.gz
+    apptainer exec <img> sage -version
+
+    The default maximum heap is 2g, too small for real WGS or deep panel data: pass -Xmx.
+
+    The jar is /opt/sage/sage.jar. Other entry points are reached by giving the class name
+    first, e.g. sage com.hartwig.hmftools.sage.append.SageAppendApplication

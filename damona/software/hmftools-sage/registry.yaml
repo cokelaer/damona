@@ -1,0 +1,13 @@
+hmftools-sage:
+  binaries: sage
+  releases:
+#     4.2.0:
+#       download: https://zenodo.org/record/XXXXXXX/files/hmftools-sage_4.2.0.img
+#       md5sum: XXXXXXX
+#       doi: 10.5281/zenodo.XXXXXXX
+#       filesize: XXXXXXX
+    4.2.0:
+      download: https://zenodo.org/record/24923013/files/hmftools-sage_4.2.0.img
+      md5sum: fecd05410053e5ca812af3ccd72db04e
+      doi: 10.5281/zenodo.24923013
+      filesize: 216670208
