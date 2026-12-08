@@ -1,0 +1,132 @@
+Bootstrap: docker
+From: debian:trixie-20261123-slim
+Stage: build
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    # every apt package, dependencies included, is frozen by the snapshot date
+    SNAP=20261123T000000Z
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+    for s in "debian trixie" "debian trixie-updates" "debian-security trixie-security"; do
+        set -- $s
+        echo "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/$1/$SNAP $2 main"
+    done > /etc/apt/sources.list
+    apt-get -o Acquire::Retries=5 update
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        ca-certificates=20250419+deb13u1 \
+        curl \
+        make=4.4.1-2 \
+        libfile-sharedir-install-perl=0.14-2
+
+    mkdir -p /opt/src && cd /opt/src
+    # tag v1.7.0 = commit f7bf52119a2099c993332c8471c02f156f984f59
+    curl -sSfL --retry 5 -o agat.tar.gz https://github.com/NBISweden/AGAT/archive/refs/tags/v1.7.0.tar.gz
+    echo "199ff4ad500827e7631e94f5fc1f40ea310dc048a0bdb82a3aaad06fbcd1f7a9  agat.tar.gz" | sha256sum -c -
+    tar -xzf agat.tar.gz
+    cd AGAT-1.7.0
+    # the "prerequisite ... not found" warnings are expected: runtime modules live in the final stage
+    perl Makefile.PL INSTALL_BASE=/opt/agat INSTALLMAN1DIR=none INSTALLMAN3DIR=none
+    make
+    make install
+    cp LICENSE LICENSE-3RD-PARTY.txt /opt/agat/
+
+
+Bootstrap: docker
+From: debian:trixie-20261123-slim
+Stage: final
+
+%files from build
+    /opt/agat /opt/
+
+%post
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    SNAP=20261123T000000Z
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+    for s in "debian trixie" "debian trixie-updates" "debian-security trixie-security"; do
+        set -- $s
+        echo "deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/$1/$SNAP $2 main"
+    done > /etc/apt/sources.list
+    apt-get -o Acquire::Retries=5 update
+    # R + Statistics::R: plots of agat_sp_statistics / manage_introns / manage_UTRs / kraken_assess_liftover
+    # samtools: BAM input of agat_convert_minimap2_bam2gff
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        ca-certificates=20250419+deb13u1 \
+        libbio-perl-perl=1.7.8-1 \
+        libclone-perl=0.47-1+b1 \
+        libgraph-perl=1:0.9735-1 \
+        liblist-moreutils-perl=0.430-2 \
+        libfile-share-perl=0.27-2 \
+        libfile-sharedir-perl=1.118-3 \
+        liblwp-protocol-https-perl=6.14-1 \
+        libwww-perl=6.78-1+deb13u1 \
+        libmoose-perl=2.2207-1+b3 \
+        libparallel-forkmanager-perl=2.03-1 \
+        libparams-validate-perl=1.31-2+b3 \
+        libsort-naturally-perl=1.03-4 \
+        libstatistics-r-perl=0.34-2 \
+        libterm-progressbar-perl=2.23-1 \
+        libtry-tiny-perl=0.32-1 \
+        liburi-perl=5.30-1 \
+        libyaml-perl=1.31-1+deb13u1 \
+        r-base-core=4.5.0-3 \
+        samtools=1.21-1
+    apt-get clean
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /usr/share/man/*
+
+%environment
+    export PATH=/opt/agat/bin:$PATH
+    export PERL5LIB=/opt/agat/lib/perl5
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    # keep the user's R start-up files out of the plotting sessions
+    export R_PROFILE_USER=/dev/null
+    export R_ENVIRON_USER=/dev/null
+    export R_LIBS_USER=/nonexistent
+
+%labels
+    Author Thomas Cokelaer, Claude
+    Version 1.7.0
+    Description AGAT (Another Gtf/Gff Analysis Toolkit) built from source, with R plotting and samtools
+
+%runscript
+    exec agat "$@"
+
+%test
+    set -e
+    export HOME=/nonexistent
+    agat --version | grep -qx "v1\.7\.0"
+
+    # every shipped script must compile, i.e. all its Perl modules resolve
+    for f in /opt/agat/bin/*; do
+        perl -c "$f" >/dev/null 2>&1 || { echo "does not compile: $f"; perl -c "$f"; exit 1; }
+    done
+    # modules only loaded at run time
+    perl -e 'require Bio::OntologyIO::obo; require Params::Validate; require Statistics::R; require LWP::Protocol::https'
+
+    d=$(mktemp -d)
+    cd "$d"
+    printf '##gff-version 3\n' > in.gff
+    for i in 1 2 3; do
+        s=$((i * 1000)); e=$((s + 300 + i * 50))
+        printf 'chr1\tt\tgene\t%s\t%s\t.\t+\t.\tID=g%s\n' $s $e $i
+        printf 'chr1\tt\tmRNA\t%s\t%s\t.\t+\t.\tID=m%s;Parent=g%s\n' $s $e $i $i
+        printf 'chr1\tt\tCDS\t%s\t%s\t.\t+\t0\tID=c%s;Parent=m%s\n' $s $e $i $i
+    done >> in.gff
+
+    # the parser must add the missing exons
+    agat_convert_sp_gxf2gxf.pl -g in.gff -o out.gff >/dev/null
+    test "$(awk -F'\t' '$3 == "exon"' out.gff | wc -l)" -eq 3
+    agat_convert_sp_gff2gtf.pl --gff out.gff -o out.gtf >/dev/null
+    grep -q 'gene_id "g1"' out.gtf
+    # statistics with R plots
+    agat_sp_statistics.pl --gff out.gff -o stat.txt -d >/dev/null
+    grep -q "Number of gene" stat.txt
+    ls stat.txt_distribution_plots/*/*.pdf >/dev/null
+    # R bridge, independently of AGAT
+    perl -MStatistics::R -e 'my $R = Statistics::R->new(); $R->run(q`x <- 1+1`); die "R bridge" unless $R->get("x") == 2; $R->stop()'
+    agat config --expose >/dev/null
+    test -s agat_config.yaml
+    cd /
+    rm -rf "$d"
